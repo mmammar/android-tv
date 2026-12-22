@@ -1,224 +1,324 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:firebase_crashlytics/firebase_crashlytics.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flyweb/src/data/config.dart';
-import 'package:flyweb/src/helpers/HexColor.dart';
-import 'package:flyweb/src/helpers/SharedPref.dart';
-import 'package:flyweb/src/models/settings.dart';
-import 'package:flyweb/src/pages/HomeScreen.dart';
-import 'package:flyweb/src/pages/OnBoardingScreen.dart';
-import 'package:flyweb/src/repository/settings_service.dart';
-import 'package:flyweb/src/services/theme_manager.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:global_configuration/global_configuration.dart';
-import 'package:onesignal_flutter/onesignal_flutter.dart';
+import 'package:hive_flutter/adapters.dart';
+import 'package:mawaqit/const/resource.dart';
+import 'package:mawaqit/i18n/AppLanguage.dart';
+import 'package:mawaqit/i18n/l10n.dart';
+import 'package:mawaqit/main.dart';
+import 'package:mawaqit/src/helpers/AppRouter.dart';
+import 'package:mawaqit/src/helpers/CrashlyticsWrapper.dart';
+import 'package:mawaqit/src/helpers/HttpOverrides.dart';
+import 'package:mawaqit/src/helpers/PerformanceHelper.dart';
+import 'package:mawaqit/src/helpers/RelativeSizes.dart';
+import 'package:mawaqit/src/helpers/SharedPref.dart';
+import 'package:mawaqit/src/helpers/StreamGenerator.dart';
+import 'package:mawaqit/src/pages/ErrorScreen.dart';
+import 'package:mawaqit/src/pages/home/OfflineHomeScreen.dart';
+import 'package:mawaqit/src/pages/onBoarding/OnBoardingScreen.dart';
+import 'package:mawaqit/src/services/mosque_manager.dart';
+import 'package:mawaqit/src/state_management/random_hadith/random_hadith_notifier.dart';
+import 'package:mawaqit/src/widgets/InfoWidget.dart';
+import 'package:notification_overlay/notification_overlay.dart';
 import 'package:provider/provider.dart';
-import 'package:uni_links/uni_links.dart';
+import 'package:rive_splash_screen/rive_splash_screen.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
-class SplashScreen extends StatefulWidget {
-  final Settings settings;
+import '../helpers/AppDate.dart';
+import '../helpers/connectivity_provider.dart';
+import '../models/address_model.dart';
+import '../services/FeatureManager.dart';
+import 'home/widgets/show_check_internet_dialog.dart';
+import 'onBoarding/widgets/onboarding_timezone_selector.dart';
+import '../services/storage_manager.dart';
 
-  SplashScreen({this.settings});
+enum ErrorState { mosqueNotFound, noInternet, mosqueDataError }
+
+class Splash extends ConsumerStatefulWidget {
+  const Splash({super.key});
 
   @override
-  State<StatefulWidget> createState() {
-    // TODO: implement createState
-    return new _SplashScreen(settingsSplach: this.settings);
-  }
+  ConsumerState createState() => _SpashState();
 }
 
-class _SplashScreen extends State<SplashScreen> {
-  final SettingsService settingsService = SettingsService();
-  SharedPref sharedPref = SharedPref();
-  String url = "";
-  String onesignalUrl = "";
-  Settings settings = new Settings();
-  Settings settingsSplach = new Settings();
-  bool applicationProblem = false;
-  bool goBoarding = false;
-  StreamSubscription _linkSubscription;
-
-  _SplashScreen({this.settingsSplach});
+class _SpashState extends ConsumerState<Splash> with WidgetsBindingObserver {
+  final SharedPref sharedPref = SharedPref();
+  ErrorState? error;
+  bool _isNavigating = false;
+  bool _isLoading = true;
+  bool _showBoarding = true;
+  bool _isAnimationComplete = false;
+  bool _isDataLoadingComplete = false;
 
   @override
   void initState() {
     super.initState();
-    initOneSignal();
-    getSettings();
-    loadBoarding();
+    WidgetsBinding.instance.addObserver(this);
+
+    // Add timeout as safety net
+    Timer(Duration(seconds: 60), () {
+      if (mounted && !_isNavigating) {
+        _navigateToNextScreen();
+      }
+    });
+
+    _initializeApp();
+  }
+
+  Future<void> _initializeApp() async {
+    try {
+      // Initialize UI components first
+      await _initAppUI();
+
+      // Load boarding status
+      _showBoarding = await _loadBoardingStatus();
+
+      // Initialize mosque data
+      await _initMosqueData();
+
+      // Mark data loading as complete
+      setState(() {
+        _isDataLoadingComplete = true;
+      });
+
+      // Try to navigate if animation is already complete
+      _tryNavigate();
+    } catch (e, stack) {
+      logger.e("Splash initialization error: $e", stackTrace: stack);
+
+      // Still try to navigate after delay to avoid getting stuck
+      Future.delayed(Duration(seconds: 2), () {
+        if (!mounted) return;
+        final mosqueManager = context.read<MosqueManager>();
+        _showBoarding = mosqueManager.mosqueUUID == null;
+
+        setState(() {
+          _isDataLoadingComplete = true;
+        });
+
+        _tryNavigate();
+      });
+    }
+  }
+
+  // Try to navigate if both animation and data loading are complete
+  void _tryNavigate() {
+    if (!mounted) {
+      return;
+    }
+
+    if (_isAnimationComplete && _isDataLoadingComplete) {
+      setState(() {
+        _isLoading = false;
+      });
+
+      // Small delay for animation to finish
+      Future.delayed(Duration(milliseconds: 300), () {
+        _navigateToNextScreen();
+      });
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  Future<void> initOneSignal() async {
-    if (!mounted) return;
+  // Initialize UI components
+  Future<void> _initAppUI() async {
+    try {
+      await GlobalConfiguration().loadFromAsset("configuration");
 
-    OneSignal.shared.setLogLevel(OSLogLevel.verbose, OSLogLevel.none);
+      // Set system UI configurations
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersive);
+      SystemChrome.setSystemUIChangeCallback((systemOverlaysAreVisible) async {
+        if (systemOverlaysAreVisible) return;
+        await Future.delayed(Duration(seconds: 3));
+        SystemChrome.restoreSystemUIOverlays();
+      });
 
-    OneSignal.shared.setRequiresUserPrivacyConsent(true);
+      // Initialize HTTP overrides and focus settings
+      HttpOverrides.global = MyHttpOverrides();
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
 
-    var settings = {OSiOSSettings.autoPrompt: false, OSiOSSettings.promptBeforeOpeningPushUrl: true};
+      // Configure crashlytics
+      FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);
 
-    OneSignal.shared.setNotificationReceivedHandler((OSNotification notification) {
-      this.setState(() {});
-    });
-
-    OneSignal.shared.setNotificationOpenedHandler((OSNotificationOpenedResult result) {
-      this.setState(() {});
-    });
-
-    OneSignal.shared.setInAppMessageClickedHandler((OSInAppMessageAction action) {
-      this.setState(() {});
-    });
-
-    OneSignal.shared.setSubscriptionObserver((OSSubscriptionStateChanges changes) {});
-
-    OneSignal.shared.setPermissionObserver((OSPermissionStateChanges changes) {});
-
-    OneSignal.shared.setEmailSubscriptionObserver((OSEmailSubscriptionStateChanges changes) {});
-
-    // NOTE: Replace with your own app ID from https://www.onesignal.com
-    await OneSignal.shared.init('${GlobalConfiguration().getString('appIdOneSignal')}', iOSSettings: settings);
-
-    OneSignal.shared.setInFocusDisplayType(OSNotificationDisplayType.notification);
-
-    bool requiresConsent = await OneSignal.shared.requiresUserPrivacyConsent();
-
-    OneSignal.shared.consentGranted(true);
+      // Initialize wakelock as a background task
+      generateStream(Duration(minutes: 10))
+          .listen((event) => WakelockPlus.enable().catchError(CrashlyticsWrapper.sendException));
+    } catch (e, stack) {
+      logger.e("UI initialization error $e", stackTrace: stack);
+    }
   }
 
-  Future loadBoarding() async {
+  // Load boarding status
+  Future<bool> _loadBoardingStatus() async {
     try {
       var res = await sharedPref.read("boarding");
-      if (res == null) {
-        setState(() {
-          goBoarding = true;
-        });
-      }
-    } on Exception catch (exception) {
-      setState(() {
-        goBoarding = true;
-      });
-    } catch (Excepetion) {
-      setState(() {
-        goBoarding = true;
-      });
+      return res == null;
+    } catch (e) {
+      logger.e("Error loading boarding status $e");
+      return true;
     }
   }
 
-  Future<bool> _mockCheckForSession() async {
-    await Future.delayed(Duration(milliseconds: 3000), () {});
-    return true;
-  }
-
-  getSettings() async {
+  // Initialize mosque data
+  Future<void> _initMosqueData() async {
     try {
-      Settings _settings = await settingsService.getSettings();
-      sharedPref.save("settings", _settings);
-      this.setState(() {
-        url = _settings.url;
-        if (settings == null) settingsSplach = _settings;
-        settings = _settings;
-        applicationProblem = false;
-      });
-      _mockCheckForSession().then((status) {
-        var future = new Future.delayed(const Duration(milliseconds: 150), _navigateToHome);
-      });
-    } on Exception catch (exception) {
-      this.setState(() {
-        applicationProblem = true;
-      });
-    } catch (Excepetion) {
-      applicationProblem = true;
+      // Initialize language preferences
+      await context.read<AppLanguage>().fetchLocale();
+
+      // Initialize mosque manager
+      await context.read<MosqueManager>().init();
+
+      MosqueManager.setInstance(context.read<MosqueManager>());
+    } on DioError catch (e) {
+      if (e.response == null) {
+        logger.w('No internet connection: ${e.requestOptions.uri}');
+        if (mounted) setState(() => error = ErrorState.noInternet);
+      } else {
+        if (mounted) setState(() => error = ErrorState.mosqueNotFound);
+      }
+    } catch (e, stack) {
+      logger.e("Mosque data initialization error $e", stackTrace: stack);
+      if (mounted) setState(() => error = ErrorState.mosqueDataError);
     }
   }
 
-  void _navigateToHome() {
-    if (goBoarding && widget.settings.boarding == "1") {
-      sharedPref.save("boarding", "true");
-      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (BuildContext context) => OnBoardingScreen(onesignalUrl != "" ? onesignalUrl : url, settings)));
-    } else {
-      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (BuildContext context) => HomeScreen(onesignalUrl != "" ? onesignalUrl : url, settings)));
+  // Navigate to the appropriate screen
+  void _navigateToNextScreen() {
+    if (_isNavigating || !mounted) {
+      return;
+    }
+
+    _isNavigating = true;
+
+    try {
+      final mosqueManager = context.read<MosqueManager>();
+      bool hasNoMosque = mosqueManager.mosqueUUID == null;
+
+      if (hasNoMosque || _showBoarding) {
+        AppRouter.pushReplacement(OnBoardingScreen());
+      } else {
+        AppRouter.pushReplacement(OfflineHomeScreen());
+      }
+    } catch (e, stack) {
+      // Fallback navigation
+      try {
+        AppRouter.pushReplacement(OnBoardingScreen());
+      } catch (fallbackError) {
+        // Silent fallback failure
+      }
     }
   }
 
+  // Reset the app and go to boarding
+  void _changeMosque() {
+    if (_isNavigating) return;
+    _isNavigating = true;
+    AppRouter.pushReplacement(OnBoardingScreen());
+  }
+
+  // Retry initialization
+  void _retryInitialization() {
+    setState(() {
+      error = null;
+      _isNavigating = false;
+      _isLoading = true;
+      _isDataLoadingComplete = false;
+    });
+
+    _initializeApp();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    double width = MediaQuery.of(context).size.width;
-    double height = MediaQuery.of(context).size.height;
+    RelativeSizes.instance.size = MediaQuery.of(context).size;
 
-    Color firstColor = (settingsSplach != null && settingsSplach.splash != null && settingsSplach.splash.enable_img == "1")
-        ? HexColor("#FFFFFF")
-        : (settingsSplach.splash != null && settingsSplach.splash.firstColor != null && settingsSplach.splash.firstColor != "")
-            ? HexColor(settingsSplach.splash.firstColor)
-            : HexColor('${GlobalConfiguration().getValue('firstColor')}');
+    switch (error) {
+      case ErrorState.mosqueNotFound:
+        return ErrorScreen(
+          title: S.of(context).reset,
+          description: S.of(context).mosqueNotFoundMessage,
+          image: R.ASSETS_IMG_ICON_EXIT_PNG,
+          onTryAgain: _changeMosque,
+          tryAgainText: S.of(context).changeMosque,
+        );
+      case ErrorState.noInternet:
+        return ErrorScreen(
+          title: S.of(context).noInternet,
+          description: S.of(context).noInternetMessage,
+          image: R.ASSETS_SVG_NO_WI_FI_SVG,
+          onTryAgain: _retryInitialization,
+        );
+      case ErrorState.mosqueDataError:
+        return ErrorScreen(
+          title: S.of(context).error,
+          description: S.of(context).mosqueErrorMessage,
+          image: R.ASSETS_IMG_ICON_EXIT_PNG,
+          onTryAgain: _retryInitialization,
+        );
+      case null:
+        break;
+    }
 
-    Color secondColor = (settingsSplach != null && settingsSplach.splash != null && settingsSplach.splash.enable_img == "1")
-        ? HexColor("#FFFFFF")
-        : (settingsSplach.splash != null && settingsSplach.splash.secondColor != null && settingsSplach.splash.secondColor != "")
-            ? HexColor(settingsSplach.splash.secondColor)
-            : HexColor('${GlobalConfiguration().getValue('secondColor')}');
-
-    // TODO: implement build
     return Scaffold(
-      body: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          Container(
-            decoration: BoxDecoration(
-                gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, stops: [
-              0,
-              1
-            ], colors: [
-              firstColor,
-              secondColor,
-            ])),
-          ),
-          (settingsSplach.splash != null && settingsSplach.splash.enable_img != null && settingsSplach.splash.enable_img == "1")
-              ? Positioned(
-                  top: 0,
-                  right: 0,
-                  child: Image.memory(
-                    Base64Decoder().convert(settingsSplach.splash.img_splash_base64),
-                    fit: BoxFit.cover,
-                    height: height,
-                    width: width,
-                    alignment: Alignment.center,
-                  ),
-                )
-              : Container(),
-          (settingsSplach.splash != null && settingsSplach.splash.enable_logo != null)
-              ? settingsSplach.splash.enable_logo == "1"
-                  ? Align(
-                      alignment: Alignment.center,
-                      child: Image.memory(Base64Decoder().convert(settingsSplach.splash.logo_splash_base64), height: 150, width: 150),
-                    )
-                  : Container()
-              : Align(alignment: Alignment.center, child: Config.logo),
-          (applicationProblem == true)
-              ? Positioned(
-                  bottom: 160,
-                  right: 0,
-                  left: 0,
-                  child: Padding(
-                      padding: EdgeInsets.only(top: 50),
-                      child: Column(
-                        children: [
-                          Text(
-                            "System down for maintenance",
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20, color: Colors.white),
-                          ),
-                          Text(
-                            "We're sorry, our system is not available",
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 18, color: Colors.white),
-                          )
-                        ],
-                      )))
-              : Container()
-        ],
+      body: Container(
+        color: Colors.black,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Image.asset(
+              R.ASSETS_BACKGROUNDS_SPLASH_SCREEN_5_PNG,
+              fit: BoxFit.cover,
+            ),
+            RepaintBoundary(
+              child: Container(
+                width: double.infinity,
+                child: SplashScreen.callback(
+                  isLoading: _isLoading,
+                  onSuccess: (e) {
+                    // Mark animation as complete and try to navigate
+                    setState(() {
+                      _isAnimationComplete = true;
+                    });
+                    _tryNavigate();
+                  },
+                  onError: (error, stacktrace) {
+                    logger.e("Animation error $error", stackTrace: stacktrace);
+                    // Mark animation as complete even on error
+                    setState(() {
+                      _isAnimationComplete = true;
+                    });
+                    _tryNavigate();
+                  },
+                  name: R.ASSETS_ANIMATIONS_RIVE_MAWAQIT_LOGO_ANIMATION1_RIV,
+                  fit: BoxFit.cover,
+                  startAnimation: 'idle',
+                  loopAnimation: 'loading_light',
+                  endAnimation: 'loaded_text_light',
+                  width: 100,
+                  height: 100,
+                ),
+              ),
+            ),
+            Container(
+              padding: EdgeInsets.all(10),
+              child: Opacity(child: VersionWidget(), opacity: 1),
+              alignment: Alignment.bottomCenter,
+            ),
+          ],
+        ),
       ),
     );
   }

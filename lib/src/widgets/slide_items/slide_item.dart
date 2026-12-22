@@ -1,5 +1,6 @@
 import 'package:flutter/cupertino.dart';
-import 'package:flyweb/src/models/slider.dart';
+import 'package:mawaqit/src/mawaqit_image/mawaqit_image_cache.dart';
+import 'package:mawaqit/src/models/slider.dart';
 
 class SlideItem extends StatelessWidget {
   final int index;
@@ -17,14 +18,16 @@ class SlideItem extends StatelessWidget {
           height: MediaQuery.of(context).size.width,
           width: MediaQuery.of(context).size.width,
           decoration: BoxDecoration(
-              image: DecorationImage(
-                  image: NetworkImage(sliderList[index].imageUrl))),
+            image: DecorationImage(
+              image: MawaqitNetworkImageProvider(sliderList[index].imageUrl!),
+            ),
+          ),
         ),
         SizedBox(
           height: 20.0,
         ),
         Text(
-          sliderList[index].title,
+          sliderList[index].title!,
           textAlign: TextAlign.center,
           style: TextStyle(
             fontWeight: FontWeight.w700,
@@ -38,7 +41,7 @@ class SlideItem extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.symmetric(horizontal: 10.0),
             child: Text(
-              sliderList[index].description,
+              sliderList[index].description!,
               style: TextStyle(
                 letterSpacing: 1.5,
                 fontSize: 12,
